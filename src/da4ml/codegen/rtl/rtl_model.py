@@ -88,6 +88,21 @@ class RTLModel:
         clock_uncertainty: float = 0.1,
         io_delay_minmax: tuple[float, float] = (0.2, 0.4),
         register_layers: int = 1,
+        resource_optimizations: dict[str, str | dict[str, object]] | None = None,
+
+        #Pass a callable function
+        #Test a Linear model with weird activation profile LUTs and BRAMs savings
+        #Read up DSPs
+
+        #Isolate matrix vector multiplications, instead of making it distributed arithmetic keep it whole, to perform Lookup Table based solutions, x1, x2, x3
+        # x1*x2*x3 just provide that as an i/o relationship. Isolate what is to be decomposed, and see what can be optimised for LookUps. How can we
+        # implement functionality to look it up.
+        #Instead of isolating mms which are a linear layer we could just like replace the entire layer with a LUT layer and instantiate that as a BRAM somehow.
+
+        #Can we just see if we can instantiate the LUT layer with BRAM, see how we can transform the layers to support BRAM. Problem: LUT layer is very tiny
+        # Implementation is very tiny, 128 or 64. 
+
+        # Train model based on large entry
     ):
         self._flavor = flavor.lower()
         self._solution = solution
@@ -102,6 +117,14 @@ class RTLModel:
         self._io_delay_minmax = io_delay_minmax
         self._register_layers = register_layers
         self._place_holder = False
+
+        _res_opts: dict[str, str | dict[str, object]] = {}
+        for k, v in (resource_optimizations or {}).items():
+            if isinstance(v, dict):
+                _res_opts[str(k)] = {kk: str(vv).lower() if kk == 'type' else vv for kk, vv in v.items()}
+            else:
+                _res_opts[str(k)] = str(v).lower()
+        self._resource_optimizations = _res_opts
 
         assert self._flavor in ('vhdl', 'verilog'), f'Unsupported flavor {flavor}, only vhdl and verilog are supported.'
 
@@ -154,7 +177,13 @@ class RTLModel:
         if self._pipe is not None:  # Pipeline
             if not self._place_holder:
                 # Main logic
-                codes = pipeline_logic_gen(self._pipe, self._prj_name, self._print_latency, register_layers=self._register_layers)
+                codes = pipeline_logic_gen(
+                    self._pipe,
+                    self._prj_name,
+                    self._print_latency,
+                    register_layers=self._register_layers,
+                    resource_optimizations=self._resource_optimizations,
+                )
 
                 # Table memory files
                 memfiles: dict[str, str] = {}
@@ -194,7 +223,7 @@ class RTLModel:
                 memfiles = table_mem_gen(self._solution)
 
                 # Main logic
-                code = comb_logic_gen(self._solution, self._prj_name, self._print_latency, '`timescale 1ns/1ps')
+                code = comb_logic_gen(self._solution, self._prj_name, self._print_latency, '`timescale 1ns/1ps', self._resource_optimizations)
                 with open(self._path / f'src/{self._prj_name}.{suffix}', 'w') as f:
                     f.write(code)
             else:

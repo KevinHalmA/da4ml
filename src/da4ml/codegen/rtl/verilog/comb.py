@@ -44,7 +44,7 @@ def get_table_name_memfile(sol: CombLogic, op: Op) -> tuple[str, str]:
     return f'table_{str(uuid)}.mem', memfile
 
 
-def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency: bool = False) -> list[str]:
+def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency: bool = False, resource_optimizations: dict[str, str | dict] | None = None,) -> list[str]:
     ops = sol.ops
     kifs = list(map(minimal_kif, (op.qint for op in ops)))
     widths: list[int] = list(map(sum, kifs))
@@ -168,7 +168,19 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
                 name = get_table_name_memfile(sol, op)[0]
                 bw0 = widths[op.id0]
 
-                line = f'{_def} lookup_table #({bw0}, {bw}, "{name}") op_{i} (v{op.id0}, {v});'
+                _lut_val = (resource_optimizations or {}).get('LookupTable', '')
+                if isinstance(_lut_val, dict):
+                    _lut_type = str(_lut_val.get('type', '')).lower()
+                    _bwin_threshold = int(_lut_val.get('bwin_threshold', 8))
+                else:
+                    _lut_type = str(_lut_val).lower()
+                    _bwin_threshold = 8
+                use_bram = _lut_type == 'bram' and _bwin_threshold <= bw0
+
+                if use_bram:
+                    line = f'{_def} lookup_table_block #({bw0}, {bw}, "{name}") op_{i} (clk, v{op.id0}, {v});'
+                else:
+                    line = f'{_def} lookup_table #({bw0}, {bw}, "{name}") op_{i} (v{op.id0}, {v});'
 
             case 9 | -9:  # Bitwise Unary
                 if op.opcode == -9 and op.data != 1:
@@ -238,7 +250,7 @@ def output_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]]) -> list[str
     return lines
 
 
-def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, timescale: str | None = None):
+def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, timescale: str | None = None, resource_optimizations: dict[str, str | dict] | None = None,):
     inp_bits = sum(map(sum, map(minimal_kif, sol.inp_qint)))
     out_bits = sum(map(sum, map(minimal_kif, sol.out_qint)))
 
@@ -250,7 +262,7 @@ def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, ti
     ]
 
     neg_repo: dict[int, tuple[int, str]] = {}
-    ssa_lines = ssa_gen(sol, neg_repo=neg_repo, print_latency=print_latency)
+    ssa_lines = ssa_gen(sol, neg_repo=neg_repo, print_latency=print_latency, resource_optimizations=resource_optimizations)
     output_lines = output_gen(sol, neg_repo)
 
     indent = '    '

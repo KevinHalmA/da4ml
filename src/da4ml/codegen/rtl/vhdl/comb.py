@@ -30,7 +30,7 @@ def make_neg(
     return bw0, v0_name
 
 
-def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency: bool = False):
+def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency: bool = False, resource_optimizations: dict[str, str | dict] | None = None,):
     ops = sol.ops
     kifs = list(map(minimal_kif, (op.qint for op in ops)))
     widths = list(map(sum, kifs))
@@ -215,7 +215,7 @@ def output_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]]):
     return signals, assigns
 
 
-def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, timescale: str | None = None):
+def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, timescale: str | None = None, resource_optimizations: dict[str, str | dict] | None = None,):
     inp_bits = sum(map(sum, map(minimal_kif, sol.inp_qint)))
     out_bits = sum(map(sum, map(minimal_kif, sol.out_qint)))
 

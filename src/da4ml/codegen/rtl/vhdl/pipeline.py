@@ -8,6 +8,7 @@ def pipeline_logic_gen(
     print_latency=False,
     timescale: str | None = None,
     register_layers: int = 1,
+    resource_optimizations: dict[str, str | dict] | None = None,
 ):
     N = len(csol.solutions)
     inp_bits = [sum(map(sum, map(minimal_kif, sol.inp_qint))) for sol in csol.solutions]
@@ -66,6 +67,6 @@ end architecture rtl;
     ret: dict[str, str] = {}
     for i, s in enumerate(csol.solutions):
         stage_name = f'{name}_stage{i}'
-        ret[stage_name] = comb_logic_gen(s, stage_name, print_latency=print_latency, timescale=timescale)
+        ret[stage_name] = comb_logic_gen(s, stage_name, print_latency=print_latency, timescale=timescale, resource_optimizations=resource_optimizations)
     ret[name] = module
     return ret
