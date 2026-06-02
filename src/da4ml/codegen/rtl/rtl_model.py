@@ -24,6 +24,30 @@ def get_io_kifs(sol: CombLogic | Pipeline):
     return np.array(inp_kifs, np.int8), np.array(out_kifs, np.int8)
 
 
+def _n_bram_stages(csol: Pipeline) -> int:
+    """Stage count holding at least one BRAM-promoted lookup."""
+    return sum(
+        1 for sol in csol.solutions
+        if any(op.opcode == 8 and (op.data >> 32) & 1 for op in sol.ops)
+    )
+
+
+def _n_dsp_stages(csol: Pipeline) -> int:
+    """Stage count holding at least one DSP-promoted vmul."""
+    return sum(
+        1 for sol in csol.solutions
+        if any(op.opcode == 7 and (op.data >> 33) & 1 for op in sol.ops)
+    )
+
+
+def _n_dsp_adder_stages(csol: Pipeline) -> int:
+    """Stage count holding at least one clocked DSP-adder."""
+    return sum(
+        1 for sol in csol.solutions
+        if any(op.opcode in (0, 1, 4) and (op.impl & 1) for op in sol.ops)
+    )
+
+
 def binder_gen(csol: Pipeline | CombLogic, module_name: str, II: int = 1, latency_multiplier: int = 1):
     k_in, i_in, f_in = zip(*map(minimal_kif, csol.inp_qint))
     k_out, i_out, f_out = zip(*map(minimal_kif, csol.out_qint))
@@ -89,20 +113,6 @@ class RTLModel:
         io_delay_minmax: tuple[float, float] = (0.2, 0.4),
         register_layers: int = 1,
         resource_optimizations: dict[str, str | dict[str, object]] | None = None,
-
-        #Pass a callable function
-        #Test a Linear model with weird activation profile LUTs and BRAMs savings
-        #Read up DSPs
-
-        #Isolate matrix vector multiplications, instead of making it distributed arithmetic keep it whole, to perform Lookup Table based solutions, x1, x2, x3
-        # x1*x2*x3 just provide that as an i/o relationship. Isolate what is to be decomposed, and see what can be optimised for LookUps. How can we
-        # implement functionality to look it up.
-        #Instead of isolating mms which are a linear layer we could just like replace the entire layer with a LUT layer and instantiate that as a BRAM somehow.
-
-        #Can we just see if we can instantiate the LUT layer with BRAM, see how we can transform the layers to support BRAM. Problem: LUT layer is very tiny
-        # Implementation is very tiny, 128 or 64. 
-
-        # Train model based on large entry
     ):
         self._flavor = flavor.lower()
         self._solution = solution
@@ -454,12 +464,23 @@ class RTLModel:
         in_bits, out_bits = np.sum(kifs_in), np.sum(kifs_out)
         if self._pipe is not None:
             n_stage = len(self._pipe[0])
+            n_bram = _n_bram_stages(self._pipe)
+            n_dsp = _n_dsp_stages(self._pipe)
+            n_dsp_add = _n_dsp_adder_stages(self._pipe)
             delay_suffix = '' if self._register_layers == 1 else f'x {self._register_layers} '
             lat_cutoff = self._latency_cutoff
             reg_bits = self._pipe.reg_bits
+            clocked_notes = []
+            if n_bram:
+                clocked_notes.append(f'{n_bram} BRAM-backed')
+            if n_dsp:
+                clocked_notes.append(f'{n_dsp} DSP-mul-backed')
+            if n_dsp_add:
+                clocked_notes.append(f'{n_dsp_add} DSP-adder-backed')
+            clocked_note = (', ' + ', '.join(clocked_notes)) if clocked_notes else ''
             spec = f"""Top Module: {self._prj_name}\n====================
 {inp_size} ({in_bits} bits) -> {out_size} ({out_bits} bits)
-{n_stage} {delay_suffix}stages @ max_delay={lat_cutoff}
+{n_stage} {delay_suffix}stages{clocked_note} @ max_delay={lat_cutoff}
 Estimated cost: {cost} LUTs, {reg_bits} FFs"""
 
         else:

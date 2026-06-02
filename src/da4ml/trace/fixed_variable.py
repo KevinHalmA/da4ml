@@ -121,14 +121,16 @@ class LookupTable:
             self.spec, self.table = to_spec(values)
 
     @overload
-    def lookup(self, var: 'FixedVariable', qint_in: QInterval) -> 'FixedVariable': ...
+    def lookup(self, var: 'FixedVariable', qint_in: QInterval, impl: str = 'lut') -> 'FixedVariable': ...
 
     @overload
-    def lookup(self, var: np.floating | float, qint_in: QInterval | tuple[float, float, float]) -> float: ...
+    def lookup(
+        self, var: np.floating | float, qint_in: QInterval | tuple[float, float, float], impl: str = 'lut'
+    ) -> float: ...
 
-    def lookup(self, var, qint_in: QInterval | tuple[float, float, float]):
+    def lookup(self, var, qint_in: QInterval | tuple[float, float, float], impl: str = 'lut'):
         if isinstance(var, FixedVariable):
-            return var.lookup(self, original_qint=qint_in)
+            return var.lookup(self, original_qint=qint_in, impl=impl)
         else:
             _min, _max, _step = qint_in
             assert _min <= var <= _max, f'Value {var} out of range [{_min}, {_max}]'
@@ -277,6 +279,7 @@ class FixedVariable:
         _factor: float | Decimal = 1.0,
         _data: Decimal | None = None,
         _id: UUID | None = None,
+        _impl: str = 'lut',
     ) -> None:
         if self.__normal__variable__:
             assert low <= high, f'low {low} must be less than high {high}'
@@ -300,6 +303,7 @@ class FixedVariable:
         self._data = _data
         self.id = _id or UUID(int=rd.getrandbits(128), version=4)
         self.hwconf = HWConfig(*hwconf)
+        self._impl = _impl
 
         if opr == 'cadd':
             assert _data is not None, 'cadd must have data'
@@ -332,7 +336,24 @@ class FixedVariable:
             assert len(self._from) == 1
             b_in = sum(self._from[0].kif)
             b_out = sum(self.kif)
-            _latency = max(b_in - 6, 1) + self._from[0].latency
+            parent_lat = self._from[0].latency
+            latency_cutoff = self.hwconf.latency_cutoff
+
+            if getattr(self, '_impl', 'lut') == 'bram':
+                # Clocked BRAM read in a dedicated stage. The BRAM's internal
+                # readout flop replaces the wrapper's stage_inp register, so
+                # a BRAM stage costs one register cycle just like an LUT
+                # stage. Stage layout: parent -> BRAM (parent_stage+1) ->
+                # consumers (parent_stage+2).
+                _cost = b_out * 0.05  # negligible LUT charge; BRAM tracked separately.
+                if latency_cutoff > 0:
+                    parent_stage = floor(parent_lat / (latency_cutoff + 1e-9))
+                    _latency = (parent_stage + 2) * latency_cutoff - 1e-6
+                else:
+                    _latency = parent_lat + 1.0
+                return _cost, _latency
+
+            _latency = max(b_in - 6, 1) + parent_lat
             _cost = 2 ** max(b_in - 5, 0) * ceil(b_out / 2)
             if b_in < 5:
                 _cost *= b_in / 5
@@ -343,6 +364,19 @@ class FixedVariable:
             adder_size = self.hwconf.adder_size
             carry_size = self.hwconf.carry_size
             latency_cutoff = self.hwconf.latency_cutoff
+
+            # DSP-backed multiplier (registered a*b on a DSP48E2 slice);
+            # same clocked-stage placement as a BRAM lookup.
+            if self.opr == 'vmul' and getattr(self, '_impl', 'lut') == 'dsp':
+                v0, v1 = self._from
+                parent_lat = max(v0.latency, v1.latency)
+                _cost = 0.0
+                if latency_cutoff > 0:
+                    parent_stage = floor(parent_lat / (latency_cutoff + 1e-9))
+                    _latency = (parent_stage + 2) * latency_cutoff - 1e-6
+                else:
+                    _latency = parent_lat + 1.0
+                return _cost, _latency
 
             if self.opr in ('min', 'max', 'vadd'):
                 assert len(self._from) == 2
@@ -362,11 +396,33 @@ class FixedVariable:
                 v0, v1 = self._from
                 b0, b1 = sum(v0.kif), sum(v1.kif)
                 int0, int1 = v0.qint, v1.qint
-                dlat0, _cost0 = cost_add(int0, int0, 0, False, adder_size, carry_size)
-                dlat1, _cost1 = cost_add(int1, int1, 0, False, adder_size, carry_size)
-                dlat = max(dlat0 * b1, dlat1 * b0)
-                _cost = min(_cost0 * b1, _cost1 * b0)
-                base_latency = max(v0.latency, v1.latency)
+                # Var-by-const fast path: the multiply collapses to a sum
+                # of ``n_csd`` shifted copies of the variable. The legacy
+                # bit-serial estimate over-counts this case and would trip
+                # the latency-cutoff assertion below.
+                v_var, v_const = None, None
+                if v0.low == v0.high:
+                    v_var, v_const = v1, v0
+                elif v1.low == v1.high:
+                    v_var, v_const = v0, v1
+                if v_var is not None:
+                    const_value = float(v_const.low)
+                    n_csd = sum(1 for _ in to_csd_powers(const_value))
+                    var_bw = sum(v_var.kif)
+                    dlat_var, _ = cost_add(v_var.qint, v_var.qint, 0, False, adder_size, carry_size)
+                    if n_csd <= 1:
+                        dlat = 0.0
+                        _cost = 0.0
+                    else:
+                        dlat = ceil(log2(n_csd)) * dlat_var
+                        _cost = float((n_csd - 1) * var_bw)
+                    base_latency = v_var.latency
+                else:
+                    dlat0, _cost0 = cost_add(int0, int0, 0, False, adder_size, carry_size)
+                    dlat1, _cost1 = cost_add(int1, int1, 0, False, adder_size, carry_size)
+                    dlat = max(dlat0 * b1, dlat1 * b0)
+                    _cost = min(_cost0 * b1, _cost1 * b0)
+                    base_latency = max(v0.latency, v1.latency)
             else:
                 raise NotImplementedError(f'Operation {self.opr} is unknown')
 
@@ -449,6 +505,7 @@ class FixedVariable:
             _id=self.id,
             _data=self._data,
             hwconf=self.hwconf,
+            _impl=getattr(self, '_impl', 'lut'),
         )
 
     def __add__(self, other: 'FixedVariable|float|Decimal|int'):
@@ -602,6 +659,7 @@ class FixedVariable:
             _id=self.id,
             _data=self._data,
             hwconf=self.hwconf,
+            _impl=getattr(self, '_impl', 'lut'),
         )
 
     def __lshift__(self, other: int):
@@ -932,7 +990,12 @@ class FixedVariable:
         qint = (float(_qint[0]), float(_qint[1]), float(_qint[2]))
         return (self - other).msb_mux(self, other, qint=qint, zt_sensitive=False)
 
-    def lookup(self, table: LookupTable | np.ndarray, original_qint: tuple[float, float, float] | None = None) -> 'FixedVariable':
+    def lookup(
+        self,
+        table: LookupTable | np.ndarray,
+        original_qint: tuple[float, float, float] | None = None,
+        impl: str = 'lut',
+    ) -> 'FixedVariable':
         """Use a lookup table to map the variable.
         When the table is a numpy array, the table starts at the lowest possible value of the variable
         When the table is in LookupTable format, the table starts at the normalized lowest value of the variable. (i.e., if the variable has negative _factor, the table is reversed)
@@ -943,6 +1006,11 @@ class FixedVariable:
             Lookup table to use
         original_qint : tuple[float, float, float] | None
             The original quantization interval of the variable where the original table is applied to. The table will be remapped to fit the variable's quantization interval if provided. If not provided, the table is assumed, and must match the variable's quantization interval.
+        impl : str
+            'lut' (combinational distributed ROM, default) or 'bram'
+            (BRAM-backed ROM). The 'bram' variant forces a stage boundary
+            on both sides of the lookup so that the inter-stage registers
+            act as the BRAM address and output flops.
 
         Returns
         -------
@@ -976,6 +1044,8 @@ class FixedVariable:
             if self._factor < 0:
                 table = table[::-1]  # Reverse the table for negative factor
 
+        assert impl in ('lut', 'bram'), f'lookup impl must be "lut" or "bram", got {impl!r}'
+
         _table, table_id = table_context.register_table(table)
 
         return FixedVariable(
@@ -987,6 +1057,7 @@ class FixedVariable:
             opr='lookup',
             hwconf=self.hwconf,
             _data=Decimal(table_id),
+            _impl=impl,
         )
 
     def unary_bit_op(self, _type: str):

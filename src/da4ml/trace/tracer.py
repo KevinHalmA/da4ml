@@ -131,7 +131,11 @@ def _comb_trace(inputs: Sequence[FixedVariable], outputs: Sequence[FixedVariable
                 data = v._data
                 assert data is not None, 'lookup must have data'
                 assert id0 < i, f'{id0} {i} {v.id}'
-                op = Op(id0, -1, opcode, table_map[int(data)], v.unscaled.qint, v.latency, v.cost)
+                # bit 32 of op.data carries the codegen impl hint
+                # (0 = LUT, 1 = BRAM); the low 32 bits hold the table index.
+                impl_bit = (1 << 32) if getattr(v, '_impl', 'lut') == 'bram' else 0
+                _data = table_map[int(data)] | impl_bit
+                op = Op(id0, -1, opcode, _data, v.unscaled.qint, v.latency, v.cost)
             case 'bit_unary':
                 v0 = v._from[0]
                 id0 = index[v0.id]
@@ -172,7 +176,7 @@ def _index_remap(op: Op, idx_map: dict[int, int]) -> Op:
         data = id_c + (shift << 32)
     else:
         data = op.data
-    return Op(id0, id1, op.opcode, data, op.qint, op.latency, op.cost)
+    return Op(id0, id1, op.opcode, data, op.qint, op.latency, op.cost, op.impl)
 
 
 def compactify_comb(comb: CombLogic, keep_dead_inputs: bool = False) -> CombLogic:

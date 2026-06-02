@@ -55,7 +55,55 @@ def mmm(mat0: np.ndarray, mat1: np.ndarray):
     return _vars.reshape(shape)
 
 
+def mmm_vmul(mat0: np.ndarray, mat1: np.ndarray) -> np.ndarray:
+    """Like :func:`mmm` but bypasses the CSD short-circuit for each nonzero
+    weight, emitting a var-by-const vmul (opcode 7) instead. Powers of two
+    stay as free shifts via ``_pow2_mul``; zero weights are skipped."""
+    from functools import reduce as _freduce
+    from math import log2
+
+    shape = mat0.shape[:-1] + mat1.shape[1:]
+    mat0_2d = mat0.reshape((-1, mat0.shape[-1]))
+    mat1_2d = mat1.reshape((mat1.shape[0], -1))
+    _shape = (mat0_2d.shape[0], mat1_2d.shape[1])
+    _vars = np.empty(_shape, dtype=object)
+    for i in range(mat0_2d.shape[0]):
+        for j in range(mat1_2d.shape[1]):
+            vec0 = mat0_2d[i]
+            vec1 = mat1_2d[:, j]
+            terms: list[FixedVariable] = []
+            for k in range(len(vec0)):
+                c = vec1[k]
+                if c == 0:
+                    continue
+                v_k: FixedVariable = vec0[k]
+                if log2(abs(c)) % 1 == 0:
+                    terms.append(v_k * c)
+                    continue
+                const_var = FixedVariable.from_const(float(c), hwconf=v_k.hwconf)
+                terms.append(v_k._var_mul(const_var))
+            if not terms:
+                _vars[i, j] = FixedVariable(0, 0, 1, hwconf=vec0[0].hwconf, opr='const')
+            else:
+                _vars[i, j] = _freduce(lambda x, y: x + y, terms)
+    return _vars.reshape(shape)
+
+
 def cmvm(cm: np.ndarray, v: 'FixedVariableArray', solver_options: solver_options_t) -> np.ndarray:
+    # Three routes for each weight cell:
+    #   dsp_offload_fn      -> direct var x const vmul via mmm_vmul
+    #   offload_fn          -> per-weight CSD shift-add via mmm
+    #   neither             -> joint CMVM CSD optimisation via solve()
+    dsp_offload_fn = solver_options.get('dsp_offload_fn', None)
+    dsp_mask = dsp_offload_fn(cm, v) if dsp_offload_fn is not None else None
+    if dsp_mask is not None and np.any(dsp_mask):
+        dsp_mask = np.astype(dsp_mask, np.bool_)
+        assert dsp_mask.shape == cm.shape, f'DSP offload mask shape {dsp_mask.shape} does not match CM shape {cm.shape}'
+        dsp_cm = cm * dsp_mask.astype(cm.dtype)
+        cm = cm * (~dsp_mask).astype(cm.dtype)
+    else:
+        dsp_cm = None
+
     offload_fn = solver_options.get('offload_fn', None)
     mask = offload_fn(cm, v) if offload_fn is not None else None
     if mask is not None and np.any(mask):
@@ -63,10 +111,19 @@ def cmvm(cm: np.ndarray, v: 'FixedVariableArray', solver_options: solver_options
         assert mask.shape == cm.shape, f'Offload mask shape {mask.shape} does not match CM shape {cm.shape}'
         offload_cm = cm * mask.astype(cm.dtype)
         cm = cm * (~mask).astype(cm.dtype)
-        if np.all(cm == 0):
-            return mmm(v._vars, offload_cm)
     else:
         offload_cm = None
+
+    # Skip the C++ solver when nothing is left for the joint-CSD path.
+    if np.all(cm == 0):
+        if dsp_cm is not None and offload_cm is not None:
+            return mmm_vmul(v._vars, dsp_cm) + mmm(v._vars, offload_cm)
+        if dsp_cm is not None:
+            return mmm_vmul(v._vars, dsp_cm)
+        if offload_cm is not None:
+            return mmm(v._vars, offload_cm)
+        # All inputs masked out; fall through to solve() for the all-zero output.
+
     qintervals = [QInterval(float(_v.low), float(_v.high), float(_v.step)) for _v in v._vars]
     latencies = [float(_v.latency) for _v in v._vars]
     hwconf = v._vars.ravel()[0].hwconf
@@ -75,10 +132,13 @@ def cmvm(cm: np.ndarray, v: 'FixedVariableArray', solver_options: solver_options
     solver_options.setdefault('carry_size', hwconf.carry_size)
     _mat = np.ascontiguousarray(cm.astype(np.float32))
     solver_options.pop('offload_fn', None)
+    solver_options.pop('dsp_offload_fn', None)
     sol = solve(_mat, qintervals=qintervals, latencies=latencies, **solver_options)  # type: ignore
     _r: np.ndarray = sol(v._vars)
     if offload_cm is not None:
         _r = _r + mmm(v._vars, offload_cm)
+    if dsp_cm is not None:
+        _r = _r + mmm_vmul(v._vars, dsp_cm)
     return _r
 
 

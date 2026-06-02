@@ -1,5 +1,5 @@
 from ....types import Pipeline, minimal_kif
-from .comb import comb_logic_gen
+from .comb import _stage_has_bram, comb_logic_gen
 
 
 def pipeline_logic_gen(
@@ -13,19 +13,35 @@ def pipeline_logic_gen(
     N = len(csol.solutions)
     inp_bits = [sum(map(sum, map(minimal_kif, sol.inp_qint))) for sol in csol.solutions]
     out_bits = inp_bits[1:] + [sum(map(sum, map(minimal_kif, csol.out_qint)))]
+    bram_stages = [_stage_has_bram(sol) for sol in csol.solutions]
+
+    # See verilog/pipeline.py: drop the stage_inp register for BRAM stages so
+    # the BRAM internal flop becomes the inter-stage register.
+    drop_stage_inp = (register_layers == 1)
 
     registers = [f'signal stage{i}_inp:std_logic_vector({width - 1} downto 0);' for i, width in enumerate(inp_bits)]
     for i in range(0, register_layers - 1):
         registers += [f'signal stage{j}_inp_copy{i}:std_logic_vector({width - 1} downto 0);' for j, width in enumerate(inp_bits)]
     wires = [f'signal stage{i}_out:std_logic_vector({width - 1} downto 0);' for i, width in enumerate(out_bits)]
 
-    comb_logic = [
-        f'stage{i}:entity work.{name}_stage{i} port map(model_inp=>stage{i}_inp,model_out=>stage{i}_out);' for i in range(N)
-    ]
+    comb_logic = []
+    combinational_assigns = []
+    for i in range(N):
+        clk_bind = 'clk=>clk,' if bram_stages[i] else ''
+        comb_logic.append(
+            f'stage{i}:entity work.{name}_stage{i} port map({clk_bind}model_inp=>stage{i}_inp,model_out=>stage{i}_out);'
+        )
+        if drop_stage_inp and bram_stages[i]:
+            src = 'model_inp' if i == 0 else f'stage{i - 1}_out'
+            combinational_assigns.append(f'stage{i}_inp <= {src};')
 
     if register_layers == 1:
-        serial_logic = ['stage0_inp <= model_inp;']
-        serial_logic += [f'stage{i}_inp <= stage{i - 1}_out;' for i in range(1, N)]
+        serial_logic = []
+        if not (drop_stage_inp and bram_stages[0]):
+            serial_logic.append('stage0_inp <= model_inp;')
+        for i in range(1, N):
+            if not (drop_stage_inp and bram_stages[i]):
+                serial_logic.append(f'stage{i}_inp <= stage{i - 1}_out;')
     else:
         serial_logic = ['stage0_inp_copy0 <= model_inp;']
         for j in range(1, register_layers - 1):
@@ -54,7 +70,7 @@ architecture rtl of {name} is
     {blk.join(wires)}
 
 begin
-    {blk.join(comb_logic)}
+    {blk.join(combinational_assigns + comb_logic)}
 
     process(clk) begin
         if rising_edge(clk) then

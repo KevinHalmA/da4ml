@@ -39,6 +39,23 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
     _inp_widths = np.cumsum([0] + inp_widths)
     inp_idxs = np.stack([_inp_widths[1:] - 1, _inp_widths[:-1]], axis=1)
 
+    # See verilog/comb.py — bypass passthroughs in BRAM stages must be
+    # registered to align with the BRAM internal output flop. Dual-use
+    # passthroughs (BRAM input AND model_out) need both: combinational v{i}
+    # for the BRAM and registered v{i}_d for the output.
+    has_bram = _stage_has_bram(sol)
+    bram_input_indices: set[int] = set()
+    output_indices: set[int] = set(sol.out_idxs)
+    if has_bram:
+        for op in ops:
+            if op.opcode == 8 and (op.data >> 32) & 1:
+                bram_input_indices.add(op.id0)
+    dual_use_ops: set[int] = set()
+    if has_bram:
+        for i, op in enumerate(ops):
+            if op.opcode == -1 and i in bram_input_indices and i in output_indices:
+                dual_use_ops.add(i)
+
     signals = []
     assigns = []
     ref_count = sol.ref_count
@@ -54,9 +71,20 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
         signals.append(f'signal v{i}:std_logic_vector({bw - 1} downto {0});')
 
         match op.opcode:
-            case -1:  # Input marker
+            case -1:  # Input marker / passthrough copy
                 i0, i1 = inp_idxs[op.id0]
-                line = f'v{i} <= model_inp({i0} downto {i1});'
+                if has_bram and i in dual_use_ops:
+                    signals.append(f'signal v{i}_d:std_logic_vector({bw - 1} downto {0});')
+                    line = (
+                        f'v{i} <= model_inp({i0} downto {i1});\n    '
+                        f'process(clk) begin if rising_edge(clk) then v{i}_d <= v{i}; end if; end process;'
+                    )
+                elif has_bram and i not in bram_input_indices:
+                    # Bypass passthrough through a BRAM stage — register
+                    # to align with the BRAM's internal output flop.
+                    line = f'process(clk) begin if rising_edge(clk) then v{i} <= model_inp({i0} downto {i1}); end if; end process;'
+                else:
+                    line = f'v{i} <= model_inp({i0} downto {i1});'
 
             case 0 | 1:  # Common a+/-b<<shift oprs
                 p0, p1 = kifs[op.id0], kifs[op.id1]
@@ -146,7 +174,11 @@ def ssa_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]], print_latency:
             case 8:  # Lookup Table
                 name = get_table_name_memfile(sol, op)[0]
                 bw0 = widths[op.id0]
-                line = f'op_{i}:entity work.lookup_table generic map(BW_IN=>{bw0},BW_OUT=>{bw},MEM_FILE=>"{name}") port map(inp=>v{op.id0},outp=>v{i});'
+                use_bram = bool((op.data >> 32) & 1)
+                if use_bram:
+                    line = f'op_{i}:entity work.lookup_table_block generic map(BW_IN=>{bw0},BW_OUT=>{bw},MEM_FILE=>"{name}") port map(clk=>clk,inp=>v{op.id0},outp=>v{i});'
+                else:
+                    line = f'op_{i}:entity work.lookup_table generic map(BW_IN=>{bw0},BW_OUT=>{bw},MEM_FILE=>"{name}") port map(inp=>v{op.id0},outp=>v{i});'
 
             case 9 | -9:  # Bitwise unary ops
                 bw0 = widths[op.id0]
@@ -200,6 +232,25 @@ def output_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]]):
     widths = list(map(sum, map(minimal_kif, sol.out_qint)))
     _widths = np.cumsum([0] + widths)
     out_idxs = np.stack([_widths[1:] - 1, _widths[:-1]], axis=1)
+
+    # Mirror the dual-use detection from ssa_gen so model_out reads the
+    # registered v{idx}_d for dual-use passthroughs (alignment with BRAM).
+    has_bram = _stage_has_bram(sol)
+    bram_input_indices: set[int] = set()
+    output_indices: set[int] = set(sol.out_idxs)
+    if has_bram:
+        for op in sol.ops:
+            if op.opcode == 8 and (op.data >> 32) & 1:
+                bram_input_indices.add(op.id0)
+    dual_use_ops: set[int] = set()
+    if has_bram:
+        for i, op in enumerate(sol.ops):
+            if op.opcode == -1 and i in bram_input_indices and i in output_indices:
+                dual_use_ops.add(i)
+
+    def _v_for_output(idx: int) -> str:
+        return f'v{idx}_d' if idx in dual_use_ops else f'v{idx}'
+
     for i, idx in enumerate(sol.out_idxs):
         if idx < 0:
             continue
@@ -208,11 +259,15 @@ def output_gen(sol: CombLogic, neg_repo: dict[int, tuple[int, str]]):
             continue
         bw = widths[i]
         if sol.out_negs[i]:
-            bw, name = make_neg(signals, assigns, idx, sol.ops[idx].qint, f'v{idx}', neg_repo)
+            bw, name = make_neg(signals, assigns, idx, sol.ops[idx].qint, _v_for_output(idx), neg_repo)
             assigns.append(f'model_out({i0} downto {i1}) <= {name}({bw - 1} downto {0});')
         else:
-            assigns.append(f'model_out({i0} downto {i1}) <= v{idx}({bw - 1} downto {0});')
+            assigns.append(f'model_out({i0} downto {i1}) <= {_v_for_output(idx)}({bw - 1} downto {0});')
     return signals, assigns
+
+
+def _stage_has_bram(sol: CombLogic) -> bool:
+    return any(op.opcode == 8 and (op.data >> 32) & 1 for op in sol.ops)
 
 
 def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, timescale: str | None = None, resource_optimizations: dict[str, str | dict] | None = None,):
@@ -230,13 +285,16 @@ def comb_logic_gen(sol: CombLogic, fn_name: str, print_latency: bool = False, ti
     if any(abs(op.opcode) == 9 and op.data == 2 for op in sol.ops):
         extra_lib += 'use ieee.std_logic_misc.and_reduce;\n'
 
+    has_bram = _stage_has_bram(sol)
+    clk_port_line = '    clk:in std_logic;\n' if has_bram else ''
+
     code = f"""library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 {extra_lib}
 
 entity {fn_name} is port(
-    model_inp:in std_logic_vector({inp_bits - 1} downto {0});
+{clk_port_line}    model_inp:in std_logic_vector({inp_bits - 1} downto {0});
     model_out:out std_logic_vector({out_bits - 1} downto {0})
 );
 end entity {fn_name};

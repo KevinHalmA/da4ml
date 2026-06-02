@@ -62,6 +62,11 @@ class Op(NamedTuple):
     qint: QInterval
     latency: float
     cost: float
+    impl: int = 0
+    """Codegen-only flag word for resource-mapping hints whose host opcodes
+    carry signed ``data`` (where the bit-32/33 trick used for BRAM and
+    DSP-mul would collide with sign extension). Never serialised to the
+    DAIS binary format."""
 
 
 class Pair(NamedTuple):
@@ -293,8 +298,10 @@ class CombLogic(NamedTuple):
                     v0 = buf[op.id0]
                     tables = self.lookup_tables
                     assert tables is not None, 'No lookup table provided for lookup operation'
-                    table = tables[op.data]
-                    buf[i] = table.lookup(v0, self.ops[op.id0].qint)
+                    table_idx = op.data & 0xFFFFFFFF
+                    impl = 'bram' if (op.data >> 32) & 1 else 'lut'
+                    table = tables[table_idx]
+                    buf[i] = table.lookup(v0, self.ops[op.id0].qint, impl=impl)
                 case 9 | -9:  # Unary bitwise operation
                     v0 = buf[op.id0]
                     buf[i] = unary_bit_op(v0 if op.opcode == 9 else -v0, op.data, self.ops[op.id0].qint, op.qint)
@@ -342,7 +349,9 @@ class CombLogic(NamedTuple):
                     case 7:
                         op_str = f'buf[{op.id0}] * buf[{op.id1}]'
                     case 8:
-                        op_str = f'tables[{int(op.data)}].lookup(buf[{op.id0}])'
+                        _tab_idx = op.data & 0xFFFFFFFF
+                        _impl = 'bram' if (op.data >> 32) & 1 else 'lut'
+                        op_str = f'tables[{_tab_idx}].lookup(buf[{op.id0}], impl={_impl})'
                     case 9 | -9:
                         _sign = '' if op.opcode == 9 else '-'
                         op_symbol = {0: '~', 1: 'any*', 2: 'all*'}[op.data]
@@ -523,12 +532,20 @@ class CombLogic(NamedTuple):
             buf[2] = op.id1
             buf[5:] = minimal_kif(op.qint)
             buf_u64 = buf[3:5].view(np.uint64)
-            if op.opcode != 8:
-                buf_u64[0] = op.data & 0xFFFFFFFFFFFFFFFF
-            else:
+            if op.opcode == 8:
                 assert self.lookup_tables is not None
-                pad_left = self.lookup_tables[op.data]._get_pads(self.ops[op.id0].qint)[0]
-                buf_u64[0] = ((pad_left << 32) | op.data) & 0xFFFFFFFFFFFFFFFF
+                # Strip codegen-only bits (e.g. impl flag in bit 32) before
+                # serializing; the high 32 bits are reused for pad_left.
+                table_idx = op.data & 0xFFFFFFFF
+                pad_left = self.lookup_tables[table_idx]._get_pads(self.ops[op.id0].qint)[0]
+                buf_u64[0] = ((pad_left << 32) | table_idx) & 0xFFFFFFFFFFFFFFFF
+            elif op.opcode == 7:
+                # Strip codegen-only DSP placement flag (bit 33) before
+                # serializing; the DAIS interpreter expects op.data == 0
+                # for vmul.
+                buf_u64[0] = op.data & ~(1 << 33) & 0xFFFFFFFFFFFFFFFF
+            else:
+                buf_u64[0] = op.data & 0xFFFFFFFFFFFFFFFF
         data = np.concatenate([header, code.flatten()])
 
         if self.lookup_tables is None:
