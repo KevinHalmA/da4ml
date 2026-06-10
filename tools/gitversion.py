@@ -14,6 +14,10 @@ def get_git_version() -> str:
     except (subprocess.CalledProcessError, FileNotFoundError):
         version = '0.0.0-0-g0000000'
 
+    if '-' not in version:
+        # No tag reachable (e.g. shallow or tagless clone): describe emits a bare hash.
+        version = f'0.0.0-0-g{version}'
+
     ver, n_commits, git_hash = version.rsplit('-', 2)
     if ver.startswith('v'):
         ver = ver[1:]
