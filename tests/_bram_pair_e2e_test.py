@@ -25,6 +25,12 @@ from da4ml.codegen import RTLModel
 from da4ml.trace import FixedVariableArray, HWConfig, comb_trace, mark_bram
 
 
+# Skip under pytest when verilator is unavailable (e.g. CI runners).
+if shutil.which('verilator') is None:
+    import pytest
+
+    pytest.skip('verilator not found', allow_module_level=True)
+
 CUTOFF = 5.0
 TRACE_HWCONF = HWConfig(1, -1, -1)
 
