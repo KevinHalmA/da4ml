@@ -71,7 +71,9 @@ def _get_new_idx(
     return p0_idx
 
 
-def to_pipeline(comb: CombLogic, latency_cutoff: float, retiming: bool = True, verbose: bool = True) -> Pipeline:
+def to_pipeline(
+    comb: CombLogic, latency_cutoff: float, retiming: bool = True, verbose: bool = True, relaxed: bool = False
+) -> Pipeline:
     """Split the record into multiple stages based on the latency of the operations.
     Only useful for HDL generation.
 
@@ -88,6 +90,10 @@ def to_pipeline(comb: CombLogic, latency_cutoff: float, retiming: bool = True, v
     verbose : bool
         Whether to print the actual cutoff used for splitting. Only used if rebalance is True.
         Default is True.
+    relaxed : bool
+        Skip the stage-isolation safety net. Use with ``mark_*(relaxed=True)``,
+        which leaves combinational ops sharing clocked stages on purpose.
+        Default is False.
 
     Returns
     -------
@@ -105,7 +111,8 @@ def to_pipeline(comb: CombLogic, latency_cutoff: float, retiming: bool = True, v
     # Safety net for trace-time clocked placements (e.g. FixedVariable.lookup(impl='bram')):
     # if any combinational op landed in a stage holding a clocked op, re-run the
     # mark_bram sweep with a false predicate to enforce stage isolation.
-    if latency_cutoff > 0 and any(_is_clocked_op(op) for op in comb.ops):
+    # Skipped under relaxed staging, where the sharing is intentional.
+    if latency_cutoff > 0 and not relaxed and any(_is_clocked_op(op) for op in comb.ops):
         clocked_stages = {get_stage(op) for op in comb.ops if _is_clocked_op(op)}
         mixed = any(
             (op.opcode != -1) and (not _is_clocked_op(op)) and (get_stage(op) in clocked_stages)
@@ -305,7 +312,9 @@ def _mark_clocked_sweep(
     dsp_predicate: Callable[[int, int, int], bool],
     latency_cutoff: float,
     clocked_stages_to_avoid: set[int],
-) -> tuple[list[Op], set[int], set[int], set[int]]:
+    relaxed: bool = False,
+    clocked_parent_idxs: set[int] | None = None,
+) -> tuple[list[Op], set[int], set[int], set[int], set[int]]:
     """Single forward sweep of the clocked-op promotion algorithm.
 
     Promotes opcode-8 lookups to BRAM and opcode-7 vmuls to DSP when the
@@ -313,14 +322,20 @@ def _mark_clocked_sweep(
     non-clocked ops out of ``clocked_stages_to_avoid``. Clocked ops may
     co-occupy a stage (their internal output flops align); combinational
     ops may not (they would feed the inter-stage register a cycle ahead
-    of the clocked output).
+    of the clocked output). With ``relaxed``, only ops reading a clocked
+    op's un-registered direct input are evicted; the rest share the stage.
 
-    Returns ``(new_ops, bram_stages, dsp_stages, dsp_adder_stages)``.
+    Returns ``(new_ops, bram_stages, dsp_stages, dsp_adder_stages,
+    clocked_parents)``; ``clocked_parents`` holds the graph indices of
+    the clocked ops' direct parents.
     """
     new_ops: list[Op] = []
     bram_stages: set[int] = set()
     dsp_stages: set[int] = set()
     dsp_adder_stages: set[int] = set()
+    clocked_parents: set[int] = set()
+    if clocked_parent_idxs is None:
+        clocked_parent_idxs = set()
     adder_size, carry_size = comb.adder_size, comb.carry_size
 
     def stage_of(lat: float) -> int:
@@ -355,6 +370,7 @@ def _mark_clocked_sweep(
                 new_cost = _atomic_cost(op, parents, adder_size, carry_size, is_bram=True)
                 new_ops.append(Op(op.id0, op.id1, op.opcode, new_data, op.qint, new_lat, new_cost, new_impl))
                 bram_stages.add(stage_of(new_lat))
+                clocked_parents.update(parent_ids)
                 continue
 
         elif op.opcode == 7:
@@ -370,6 +386,7 @@ def _mark_clocked_sweep(
                 new_cost = 0.0  # DSP slice; LUT charge is zero.
                 new_ops.append(Op(op.id0, op.id1, op.opcode, new_data, op.qint, new_lat, new_cost, new_impl))
                 dsp_stages.add(stage_of(new_lat))
+                clocked_parents.update(parent_ids)
                 continue
 
         elif op.opcode in (0, 1, 4) and bool(op.impl & _DSP_ADD_BIT):
@@ -379,6 +396,7 @@ def _mark_clocked_sweep(
             new_lat = (parent_stage + 2) * latency_cutoff - 1e-6
             new_ops.append(Op(op.id0, op.id1, op.opcode, new_data, op.qint, new_lat, 0.0, new_impl))
             dsp_adder_stages.add(stage_of(new_lat))
+            clocked_parents.update(parent_ids)
             continue
 
         dlat = _atomic_dlat(op, parents, adder_size, carry_size)
@@ -400,8 +418,11 @@ def _mark_clocked_sweep(
             if min_stage_lat > new_lat:
                 new_lat = min_stage_lat
 
-        # Non-clocked ops avoid stages occupied by clocked ops.
-        if clocked_stages_to_avoid:
+        # Non-clocked ops avoid stages occupied by clocked ops. Under relaxed
+        # staging only readers of a clocked op's direct input are evicted:
+        # that signal is emitted un-registered for the primitive's internal
+        # flop, so a combinational reader would see next-token data.
+        if clocked_stages_to_avoid and (not relaxed or any(pid in clocked_parent_idxs for pid in parent_ids)):
             tgt = stage_of(new_lat)
             while tgt in clocked_stages_to_avoid:
                 tgt += 1
@@ -412,7 +433,7 @@ def _mark_clocked_sweep(
         new_cost = _atomic_cost(op, parents, adder_size, carry_size, is_bram=False) if op.opcode == 8 else op.cost
         new_ops.append(Op(op.id0, op.id1, op.opcode, new_data, op.qint, new_lat, new_cost, new_impl))
 
-    return new_ops, bram_stages, dsp_stages, dsp_adder_stages
+    return new_ops, bram_stages, dsp_stages, dsp_adder_stages, clocked_parents
 
 
 def _mark_clocked(
@@ -423,6 +444,7 @@ def _mark_clocked(
     *,
     max_iter: int = 256,
     fn_name: str = 'mark_clocked',
+    relaxed: bool = False,
 ) -> CombLogic:
     """Fixed-point driver behind :func:`mark_bram` / :func:`mark_dsp` /
     :func:`mark_dsp_adder`. Sweeps until the union of BRAM, DSP and
@@ -432,8 +454,8 @@ def _mark_clocked(
     of iterations; deep dependency chains need more."""
     assert latency_cutoff > 0, f'{fn_name} requires a positive latency_cutoff'
 
-    new_ops, bram_stages, dsp_stages, dsp_adder_stages = _mark_clocked_sweep(
-        comb, bram_predicate, dsp_predicate, latency_cutoff, set()
+    new_ops, bram_stages, dsp_stages, dsp_adder_stages, clocked_parents = _mark_clocked_sweep(
+        comb, bram_predicate, dsp_predicate, latency_cutoff, set(), relaxed
     )
     clocked_stages = bram_stages | dsp_stages | dsp_adder_stages
 
@@ -441,13 +463,14 @@ def _mark_clocked(
         return comb._replace(ops=new_ops)
 
     for _ in range(max_iter):
-        new_ops, bram_stages, dsp_stages, dsp_adder_stages = _mark_clocked_sweep(
-            comb, bram_predicate, dsp_predicate, latency_cutoff, clocked_stages
+        new_ops, bram_stages, dsp_stages, dsp_adder_stages, next_parents = _mark_clocked_sweep(
+            comb, bram_predicate, dsp_predicate, latency_cutoff, clocked_stages, relaxed, clocked_parents
         )
         next_clocked = bram_stages | dsp_stages | dsp_adder_stages
-        if next_clocked == clocked_stages:
+        if next_clocked == clocked_stages and next_parents == clocked_parents:
             return comb._replace(ops=new_ops)
         clocked_stages = next_clocked
+        clocked_parents = next_parents
 
     raise RuntimeError(
         f'{fn_name}: clocked-stage fixed point did not converge in {max_iter} iterations. '
@@ -463,6 +486,7 @@ def mark_bram(
     *,
     pair_within_stage: bool = False,
     max_iter: int = 256,
+    relaxed: bool = False,
 ) -> CombLogic:
     """Post-trace BRAM promotion of opcode-8 (lookup) ops.
 
@@ -497,6 +521,11 @@ def mark_bram(
         same-stage scope.
     max_iter : int
         Safety cap on the clocked-stage fixed-point iteration.
+    relaxed : bool, default False
+        Let combinational ops share clocked stages instead of evicting
+        them; only ops reading a clocked op's direct input are still
+        pushed out. Pass ``relaxed=True`` to :func:`to_pipeline` as well,
+        or its isolation safety net will undo the relaxation.
     """
     out = _mark_clocked(
         comb,
@@ -505,6 +534,7 @@ def mark_bram(
         latency_cutoff=latency_cutoff,
         max_iter=max_iter,
         fn_name='mark_bram',
+        relaxed=relaxed,
     )
     if pair_within_stage:
         out = _set_bram_pair_hint(out)
@@ -525,6 +555,7 @@ def mark_dsp(
     latency_cutoff: float,
     *,
     max_iter: int = 256,
+    relaxed: bool = False,
 ) -> CombLogic:
     """Post-trace DSP promotion of opcode-7 (vmul) ops.
 
@@ -547,6 +578,8 @@ def mark_dsp(
         Pipelining cutoff (must be > 0).
     max_iter : int
         Safety cap on the clocked-stage fixed-point iteration.
+    relaxed : bool, default False
+        See :func:`mark_bram`.
     """
     return _mark_clocked(
         comb,
@@ -555,6 +588,7 @@ def mark_dsp(
         latency_cutoff=latency_cutoff,
         max_iter=max_iter,
         fn_name='mark_dsp',
+        relaxed=relaxed,
     )
 
 
@@ -574,6 +608,7 @@ def mark_dsp_adder(
     clocked: bool = False,
     max_ops: int | None = None,
     max_iter: int = 256,
+    relaxed: bool = False,
 ) -> CombLogic:
     """Post-trace DSP-adder promotion of opcode-0/1/4 (vadd, vsub, cadd) ops.
 
@@ -606,6 +641,8 @@ def mark_dsp_adder(
         Optional cap on the number of adders promoted.
     max_iter : int
         Safety cap on the clocked-stage fixed-point iteration.
+    relaxed : bool, default False
+        See :func:`mark_bram`.
     """
     assert latency_cutoff > 0, 'mark_dsp_adder requires a positive latency_cutoff'
 
@@ -645,4 +682,5 @@ def mark_dsp_adder(
         latency_cutoff=latency_cutoff,
         max_iter=max_iter,
         fn_name='mark_dsp_adder',
+        relaxed=relaxed,
     )

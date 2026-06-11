@@ -36,12 +36,14 @@ class MarkConfig:
     dsp_clocked: bool = False
     max_ops: int = 2000
     max_iter: int = 1024
+    relaxed: bool = False  # combinational ops may share clocked stages
 
     @property
     def name(self) -> str:
         b = f'bram{self.bram_thr}' if self.bram_thr else 'bram-'
         d = f'dsp{self.dsp_bo}{"c" if self.dsp_clocked else ""}' if self.dsp_bo is not None else 'dsp-'
-        return f'{b}_{d}'
+        r = '_rlx' if self.relaxed else ''
+        return f'{b}_{d}{r}'
 
     def apply(self, comb: CombLogic, latency_cutoff: float) -> CombLogic:
         """Mark ``comb`` per this config, BRAM first then DSP-adder."""
@@ -53,6 +55,7 @@ class MarkConfig:
                 predicate=lambda a, b, ti=ti, to=to: a >= ti and b >= to,
                 latency_cutoff=latency_cutoff,
                 pair_within_stage=True,
+                relaxed=self.relaxed,
             )
         if self.dsp_bo is not None:
             bo = self.dsp_bo
@@ -63,6 +66,7 @@ class MarkConfig:
                 clocked=self.dsp_clocked,
                 max_ops=self.max_ops,
                 max_iter=self.max_iter,
+                relaxed=self.relaxed,
             )
         return out
 
@@ -136,24 +140,24 @@ class ResourceModel:
     part_name: str = ''
     clock_period: float = 0.0
 
-    def predict_marked(self, comb_marked: CombLogic) -> ResourceVector:
+    def predict_marked(self, comb_marked: CombLogic, relaxed: bool = False) -> ResourceVector:
         """Predict route resources for an already-marked ``CombLogic``."""
         cost = comb_marked.cost
         s_dsp, n_dsp = dsp_adder_promotions(comb_marked)
-        reg_bits, n_stages = pipeline_features(comb_marked, self.latency_cutoff)
+        reg_bits, n_stages = pipeline_features(comb_marked, self.latency_cutoff, relaxed=relaxed)
         lut_synth = self.a_lut + self.b_lut * cost - self.kappa_lut * s_dsp
         ff_synth = self.a_ff + self.b_ff * reg_bits
         return ResourceVector(
             lut=lut_synth * self.synth_to_route_lut,
             ff=ff_synth * self.synth_to_route_ff,
-            bram=bram_tiles(comb_marked, self.latency_cutoff),
+            bram=bram_tiles(comb_marked, self.latency_cutoff, relaxed=relaxed),
             dsp=self.dsp_per_adder * n_dsp,
             latency=n_stages,
         )
 
     def predict(self, comb_base: CombLogic, config: MarkConfig) -> ResourceVector:
         """Predict route resources for ``comb_base`` under a mark ``config``."""
-        return self.predict_marked(config.apply(comb_base, self.latency_cutoff))
+        return self.predict_marked(config.apply(comb_base, self.latency_cutoff), relaxed=config.relaxed)
 
     def __repr__(self) -> str:
         return (f'ResourceModel(part={self.part_name!r}, clk={self.clock_period}, cutoff={self.latency_cutoff}\n'
@@ -163,14 +167,17 @@ class ResourceModel:
                 f'  DSP   = {self.dsp_per_adder:.4f} * n_promoted_adders)')
 
 
-def anchor_configs(bram_floor: tuple[int, int] = BRAM_FLOOR, bo_cal: int = 11) -> dict[str, MarkConfig]:
+def anchor_configs(
+    bram_floor: tuple[int, int] = BRAM_FLOOR, bo_cal: int = 11, relaxed: bool = False
+) -> dict[str, MarkConfig]:
     """The three synth-only calibration anchors: the unmarked baseline and the
     bram-max config span the LUT/FF lines; the DSP config fixes the DSP
-    inference rate and the LUT saving."""
+    inference rate and the LUT saving. ``relaxed`` must match the staging of
+    the candidates the calibration will serve."""
     return {
-        'A0_baseline': MarkConfig(),
-        'A1_bram_max': MarkConfig(bram_thr=bram_floor),
-        'A2_dsp_cal': MarkConfig(dsp_bo=bo_cal, dsp_clocked=False),
+        'A0_baseline': MarkConfig(relaxed=relaxed),
+        'A1_bram_max': MarkConfig(bram_thr=bram_floor, relaxed=relaxed),
+        'A2_dsp_cal': MarkConfig(dsp_bo=bo_cal, dsp_clocked=False, relaxed=relaxed),
     }
 
 
@@ -197,7 +204,7 @@ def calibrate_from_synth(
     for label, cfg in anchors.items():
         marked = cfg.apply(comb_base, latency_cutoff)
         s_dsp, n_dsp = dsp_adder_promotions(marked)
-        reg_bits, _ = pipeline_features(marked, latency_cutoff)
+        reg_bits, _ = pipeline_features(marked, latency_cutoff, relaxed=cfg.relaxed)
         feats[label] = dict(cost=marked.cost, reg_bits=reg_bits, s_dsp=s_dsp, n_dsp=n_dsp)
 
     line_labels = [l for l, cfg in anchors.items() if cfg.dsp_bo is None]
@@ -248,6 +255,7 @@ def calibrate(
     work_dir: str | None = None,
     max_parallel: int = 3,
     verbose: bool = True,
+    relaxed: bool = False,
 ) -> ResourceModel:
     """Run the synth-only anchors in Vivado and return a calibrated model.
 
@@ -281,14 +289,14 @@ def calibrate(
     import tempfile
     from ._vivado import run_synth_only_projects
 
-    anchors = anchor_configs(bram_floor=bram_floor, bo_cal=bo_cal)
+    anchors = anchor_configs(bram_floor=bram_floor, bo_cal=bo_cal, relaxed=relaxed)
     work = work_dir or tempfile.mkdtemp(prefix='da4ml_calib_')
     measured = run_synth_only_projects(
         {label: cfg.apply(comb_base, latency_cutoff) for label, cfg in anchors.items()},
         work_dir=work, part_name=part_name, model_name=model_name,
         clock_period=clock_period, latency_cutoff=latency_cutoff,
         clock_uncertainty=clock_uncertainty, vivado_settings=vivado_settings,
-        max_parallel=max_parallel, verbose=verbose,
+        max_parallel=max_parallel, verbose=verbose, relaxed=relaxed,
     )
     model = calibrate_from_synth(
         comb_base, latency_cutoff, anchors, measured,

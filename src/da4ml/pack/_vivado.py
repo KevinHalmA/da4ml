@@ -41,10 +41,20 @@ def parse_util(rpt_path: Path, post_route: bool) -> dict[str, float]:
 
 
 def _write_project(comb: CombLogic, out_dir: Path, model_name: str, *, part_name: str,
-                   clock_period: float, latency_cutoff: float, clock_uncertainty: float) -> Path:
+                   clock_period: float, latency_cutoff: float, clock_uncertainty: float,
+                   relaxed: bool = False) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    RTLModel(comb, model_name, str(out_dir), latency_cutoff=latency_cutoff,
-             clock_period=clock_period, part_name=part_name, clock_uncertainty=clock_uncertainty).write()
+    if relaxed:
+        # Build the pipeline here: to_pipeline's isolation safety net would
+        # otherwise undo the relaxed stage sharing inside RTLModel.
+        from ..trace.pipeline import to_pipeline
+
+        pipe = to_pipeline(comb, latency_cutoff, verbose=False, relaxed=True)
+        RTLModel(pipe, model_name, str(out_dir),
+                 clock_period=clock_period, part_name=part_name, clock_uncertainty=clock_uncertainty).write()
+    else:
+        RTLModel(comb, model_name, str(out_dir), latency_cutoff=latency_cutoff,
+                 clock_period=clock_period, part_name=part_name, clock_uncertainty=clock_uncertainty).write()
     return out_dir
 
 
@@ -112,6 +122,7 @@ def run_synth_only_projects(
     vivado_settings: str,
     max_parallel: int = 3,
     verbose: bool = True,
+    relaxed: bool = False,
 ) -> dict[str, dict[str, float]]:
     """Synthesise each labelled ``CombLogic`` synth-only; return per-label
     post-synth ``dict(lut, ff, bram, dsp)``."""
@@ -121,7 +132,7 @@ def run_synth_only_projects(
     for label, comb in combs.items():
         prj = _write_project(comb, work / label / model_name, model_name, part_name=part_name,
                              clock_period=clock_period, latency_cutoff=latency_cutoff,
-                             clock_uncertainty=clock_uncertainty)
+                             clock_uncertainty=clock_uncertainty, relaxed=relaxed)
         prj_dirs[label] = prj
         jobs.append((label, _make_synth_only_tcl(prj)))
 
@@ -156,12 +167,13 @@ def run_route(
     clock_uncertainty: float,
     vivado_settings: str,
     verbose: bool = True,
+    relaxed: bool = False,
 ) -> dict[str, float]:
     """Full place+route of one model. Returns measured route ``lut/ff/bram/dsp``
     plus ``wns`` and ``fmax`` (MHz). Used for the single confirming run."""
     prj = _write_project(comb, Path(work_dir) / model_name, model_name, part_name=part_name,
                          clock_period=clock_period, latency_cutoff=latency_cutoff,
-                         clock_uncertainty=clock_uncertainty)
+                         clock_uncertainty=clock_uncertainty, relaxed=relaxed)
     tcl = prj / 'build_vivado_prj.tcl'
     t0 = time.time()
     subprocess.run(['bash', '-lc', _vivado_cmd(tcl, vivado_settings)],

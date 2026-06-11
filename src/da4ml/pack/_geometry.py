@@ -56,7 +56,7 @@ def _single_lookup_tiles(bits: int) -> float:
     return float(ceil(bits / _RAMB36_BITS))
 
 
-def bram_tiles(comb: CombLogic, latency_cutoff: float) -> float:
+def bram_tiles(comb: CombLogic, latency_cutoff: float, relaxed: bool = False) -> float:
     """Exact RAMB tile count codegen would emit for the promoted lookups.
 
     Mirrors the codegen path: split into stages (:func:`to_pipeline`), apply
@@ -73,6 +73,8 @@ def bram_tiles(comb: CombLogic, latency_cutoff: float) -> float:
         solo.
     latency_cutoff : float
         The pipelining cutoff used for staging; must match the build's cutoff.
+    relaxed : bool, default False
+        Staging mode; must match the mark.
 
     Returns
     -------
@@ -81,7 +83,7 @@ def bram_tiles(comb: CombLogic, latency_cutoff: float) -> float:
     """
     if latency_cutoff <= 0 or n_bram_promoted(comb) == 0:
         return 0.0
-    pipe = to_pipeline(comb, latency_cutoff, verbose=False)
+    pipe = to_pipeline(comb, latency_cutoff, verbose=False, relaxed=relaxed)
     tiles = 0.0
     for sol in pipe.solutions:
         pair_a_of, pair_b_of = _compute_bram_pairings(sol)
@@ -99,7 +101,7 @@ def bram_tiles(comb: CombLogic, latency_cutoff: float) -> float:
     return tiles
 
 
-def pipeline_features(comb: CombLogic, latency_cutoff: float) -> tuple[int, int]:
+def pipeline_features(comb: CombLogic, latency_cutoff: float, relaxed: bool = False) -> tuple[int, int]:
     """Return ``(reg_bits, n_stages)`` for the pipelined logic.
 
     ``reg_bits`` is the total registered bit count (the FF feature);
@@ -107,5 +109,5 @@ def pipeline_features(comb: CombLogic, latency_cutoff: float) -> tuple[int, int]
     """
     if latency_cutoff <= 0:
         return 0, 1
-    pipe = to_pipeline(comb, latency_cutoff, verbose=False)
+    pipe = to_pipeline(comb, latency_cutoff, verbose=False, relaxed=relaxed)
     return pipe.reg_bits, len(pipe.solutions)

@@ -18,19 +18,21 @@ def default_candidates(
     bram_floor: tuple[int, int] = BRAM_FLOOR,
     bram_hi: int = 10,
     dsp_bos: Sequence[int] = (11, 13, 15),
+    relaxed: bool = False,
 ) -> list[MarkConfig]:
     """Default predicate sweep: the unmarked baseline, a grid of BRAM-only
     thresholds, and BRAM + combinational-DSP combinations for BRAM-scarce
-    devices. Evaluating a candidate is a prediction only; no Vivado runs."""
+    devices. Evaluating a candidate is a prediction only; no Vivado runs.
+    ``relaxed`` applies relaxed staging to every candidate."""
     lo_i, lo_o = bram_floor
-    configs: list[MarkConfig] = [MarkConfig()]
+    configs: list[MarkConfig] = [MarkConfig(relaxed=relaxed)]
     for bi in range(lo_i, bram_hi + 1):
         for bo in range(lo_o, bram_hi + 1):
-            configs.append(MarkConfig(bram_thr=(bi, bo)))
+            configs.append(MarkConfig(bram_thr=(bi, bo), relaxed=relaxed))
     for bi in (8, 9, 10):
         for bo in (6, 8, 10):
             for dsp_bo in dsp_bos:
-                configs.append(MarkConfig(bram_thr=(bi, bo), dsp_bo=dsp_bo, dsp_clocked=False))
+                configs.append(MarkConfig(bram_thr=(bi, bo), dsp_bo=dsp_bo, dsp_clocked=False, relaxed=relaxed))
     return configs
 
 
@@ -122,6 +124,7 @@ def fit_model(
     model_name: str = 'jsc',
     max_parallel: int = 3,
     verbose: bool = True,
+    relaxed: bool = False,
 ) -> FitResult:
     """Choose the mark predicate that best fits ``comb_base`` onto a device.
 
@@ -146,6 +149,11 @@ def fit_model(
         Fit ``n`` identical copies of this model.
     confirm : bool
         Run one full route on the winner and attach measured resources/Fmax.
+    relaxed : bool
+        Use relaxed staging for the calibration anchors, the default
+        candidates, and the confirming build. Explicitly passed
+        ``candidates`` keep their own flag; the calibration must match
+        the candidates' staging mode.
 
     Returns
     -------
@@ -162,9 +170,10 @@ def fit_model(
             clock_period=clock_period, latency_cutoff=latency_cutoff,
             clock_uncertainty=clock_uncertainty, model_name=model_name,
             work_dir=work_dir, max_parallel=max_parallel, verbose=verbose,
+            relaxed=relaxed,
         )
 
-    configs = list(candidates) if candidates is not None else default_candidates(bram_floor=BRAM_FLOOR)
+    configs = list(candidates) if candidates is not None else default_candidates(bram_floor=BRAM_FLOOR, relaxed=relaxed)
     front = build_front(model, comb_base, configs)
     best = select_best(front, budget, objective, n_instances=n_instances)
 
@@ -188,6 +197,7 @@ def fit_model(
             marked, work_dir=work, part_name=model.part_name or part_name,
             model_name=model_name, clock_period=clock_period, latency_cutoff=latency_cutoff,
             clock_uncertainty=clock_uncertainty, vivado_settings=vivado_settings, verbose=verbose,
+            relaxed=best.config.relaxed,
         )
     if verbose:
         print(result.summary())
